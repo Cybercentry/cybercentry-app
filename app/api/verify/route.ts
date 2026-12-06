@@ -144,20 +144,40 @@ async function rpc(method: string, params: unknown[]): Promise<unknown> {
 const FREE_SCAN_MIN_NONCE = Number(process.env.FREE_SCAN_MIN_NONCE ?? "1")
 
 /**
- * Has this wallet ever sent a transaction on the chain being scanned?
+ * Has this wallet ever sent a transaction on Base MAINNET?
  *
- * Fails OPEN on an RPC error: an outage must not silently withdraw the free
- * tier for everyone. The per-wallet claim still applies either way, so the
- * worst case during an outage is the behaviour we had before this check.
+ * Mainnet deliberately, whatever chain is being scanned. The point of the
+ * check is that history costs the farmer something, and a testnet nonce costs
+ * nothing — faucet funds are free, so gating a base-sepolia scan on a
+ * base-sepolia nonce would gate it on nothing at all.
+ *
+ * Fails CLOSED. Earlier this returned true on an RPC error so an outage could
+ * not withdraw the free tier, which was wrong in a way worth spelling out: the
+ * attacker here is the one burning the RPC quota, so "the provider is
+ * struggling" is a state they can bring about, and failing open hands them the
+ * gate exactly when they have pushed hard enough. A free scan is a privilege,
+ * so when we cannot establish the wallet has history, the answer is no — the
+ * paid path is unaffected and stays open.
  */
 async function walletHasHistory(wallet: string): Promise<boolean> {
   if (FREE_SCAN_MIN_NONCE <= 0) return true
-  if (!RPC_URL) return true
+  if (!RPC_URL) return false
   try {
-    const hex = (await rpc("eth_getTransactionCount", [wallet, "latest"])) as string
-    return Number.parseInt(hex, 16) >= FREE_SCAN_MIN_NONCE
+    const res = await fetch(RPC_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionCount", params: [wallet, "latest"] }),
+      // Its own short deadline: this sits in front of a free scan, so it must
+      // not hold a request open for as long as a paid verification may.
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (!res.ok) return false
+    const j = (await res.json()) as { result?: string; error?: unknown }
+    if (j.error || typeof j.result !== "string") return false
+    const nonce = Number.parseInt(j.result, 16)
+    return Number.isFinite(nonce) && nonce >= FREE_SCAN_MIN_NONCE
   } catch {
-    return true
+    return false
   }
 }
 
@@ -260,7 +280,11 @@ export async function POST(request: Request) {
     // A wallet with no history is almost always one minted to farm this.
     // Checked before the claim so a rejected wallet does not burn its own slot.
     if (!(await walletHasHistory(wallet))) {
-      return bad(402, "This wallet has no transaction history, so the free verification is not available for it. Pay $1 USDC to scan.")
+      return bad(
+        402,
+        "The free verification needs a wallet with some Base mainnet transaction history, " +
+          "and this one has none we can confirm. Pay $1 USDC to scan.",
+      )
     }
     // One free scan per wallet. Already used → 402 so the client falls back to paying.
     if (!(await claimFreeScan(wallet))) return bad(402, "Free verification already used")
