@@ -128,6 +128,39 @@ async function rpc(method: string, params: unknown[]): Promise<unknown> {
 // have succeeded and contain a USDC Transfer of >= $1 to the treasury. Trust is
 // on-chain, not on the client — a spoofed / wrong-amount / wrong-recipient hash
 // fails. Retries ~45s because the receipt can lag the wallet resolving.
+/**
+ * Minimum transactions a wallet must already have sent to claim a free scan.
+ *
+ * One free scan per wallet is only a limit if wallets are scarce, and they are
+ * not: nine fresh addresses took nine free scans in 33 minutes on 2026-11-12,
+ * two of them one second apart. A wallet that has never sent a transaction
+ * costs nothing to create, so requiring some history is what actually makes
+ * the limit bite.
+ *
+ * It is a blunt filter and it does turn away a genuinely brand-new wallet.
+ * That is the deliberate trade: a scan costs real provider spend, and the paid
+ * path is still open to anyone.
+ */
+const FREE_SCAN_MIN_NONCE = Number(process.env.FREE_SCAN_MIN_NONCE ?? "1")
+
+/**
+ * Has this wallet ever sent a transaction on the chain being scanned?
+ *
+ * Fails OPEN on an RPC error: an outage must not silently withdraw the free
+ * tier for everyone. The per-wallet claim still applies either way, so the
+ * worst case during an outage is the behaviour we had before this check.
+ */
+async function walletHasHistory(wallet: string): Promise<boolean> {
+  if (FREE_SCAN_MIN_NONCE <= 0) return true
+  if (!RPC_URL) return true
+  try {
+    const hex = (await rpc("eth_getTransactionCount", [wallet, "latest"])) as string
+    return Number.parseInt(hex, 16) >= FREE_SCAN_MIN_NONCE
+  } catch {
+    return true
+  }
+}
+
 async function verifyByTxHash(
   txHash: string,
   chain: string,
@@ -223,6 +256,11 @@ export async function POST(request: Request) {
     if (!/^0x[0-9a-fA-F]+$/.test(sig)) return bad(400, "Invalid signature")
     if (!(await verifyFreeSignature(wallet, sig, chain, message))) {
       return bad(400, "Signature could not be verified")
+    }
+    // A wallet with no history is almost always one minted to farm this.
+    // Checked before the claim so a rejected wallet does not burn its own slot.
+    if (!(await walletHasHistory(wallet))) {
+      return bad(402, "This wallet has no transaction history, so the free verification is not available for it. Pay $1 USDC to scan.")
     }
     // One free scan per wallet. Already used → 402 so the client falls back to paying.
     if (!(await claimFreeScan(wallet))) return bad(402, "Free verification already used")
